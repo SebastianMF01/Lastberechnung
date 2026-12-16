@@ -13,24 +13,24 @@ python -m pip install -r requirements.txt
 python -m streamlit run app.py
 ```
 
-Im Browser Jahresverbrauch und Kalenderjahr eingeben, Bundesland und Zeitschritt auswählen, **Berechnen** wählen und die Intervallwerte über **CSV herunterladen** speichern. Die CSV enthält UTF-8-Text mit Semikolon als Feldtrenner und Dezimalpunkt.
+Im Browser Jahresverbrauch und Kalenderjahr eingeben, Bundesland, BDEW-Profil und Zeitschritt auswählen, **Berechnen** wählen und die Intervallwerte über **CSV herunterladen** speichern. Die CSV enthält UTF-8-Text mit Semikolon als Feldtrenner und Dezimalpunkt.
 
-Der Schieber bietet 15, 30, 45 und 60 Minuten (Voreinstellung). Jeder Zeitstempel bezeichnet den Intervallbeginn. Das Modell verteilt die Stundenenergie gleichmäßig auf vier Viertelstunden und fasst diese im gewählten Raster zusammen. So enthält etwa das Intervall 00:45 bis 01:30 eine Viertelstunde aus der ersten und zwei aus der zweiten Stunde. Rundungsreste werden in Millionsteln kWh innerhalb der jeweiligen Stunde verteilt.
+Der Schieber bietet 15, 30, 45 und 60 Minuten (Voreinstellung). Jeder Zeitstempel bezeichnet den Intervallbeginn. Zwei, drei oder vier aufeinanderfolgende Viertelstundenenergien ergeben den Wert für 30, 45 oder 60 Minuten.
 
-### Modell und Anpassung
+### Profildaten und Berechnung
 
-Die Unterscheidung nach Tagesart und der saisonale Verlauf orientieren sich methodisch am Haushaltsprofil H0. Alle Stundenfaktoren, die Saisonamplitude und die Zufallsstreuung sind eigene Modellannahmen. Die Ausgabe enthält synthetische Werte. [BDEW-Dokumentation zum Haushaltsprofil H0](https://www.bdew.de/media/documents/2000131_Anwendung-repraesentativen_Lastprofile-Step-by-step.pdf)
+Die Anwendung liest `Datenaufbereitung_Lastprofile/bdew_lastprofile.csv` einmal je Python-Prozess. Jede Kombination aus Profil, Monat, Tagestyp und Viertelstundenbeginn muss genau einmal vorkommen. Sonntage und gesetzliche Feiertage im gewählten Bundesland erhalten den Tagestyp FT, übrige Samstage SA und übrige Wochentage WT. Die Werte beschreiben repräsentative Profile. Bei P25 und S25 bezieht sich die eingegebene Jahresenergie auf den Netzbezug nach Eigenversorgung.
 
-In `lastprofil.py` stehen die 24 relativen Stundenwerte je Tagesart. Werktage haben eine frühe Morgenspitze, Samstage einen späteren Anstieg und Sonntage eine ausgeprägte Mittagsspitze. Bundesweite Feiertage und Feiertage des ausgewählten Bundeslandes verwenden das Sonntagsprofil. Maßgeblich ist der Bundeslandkalender der Bibliothek `holidays`; örtliche Sonderregeln einzelner Gemeinden werden nicht gesondert erfasst. Ein jährlicher Kosinus moduliert die Gewichte um ±15 % mit Maximum Mitte Januar. Jede Stunde erhält zusätzlich einen gleichverteilten Zufallsfaktor zwischen 0,9 und 1,1. Das Kalenderjahr als Startwert macht das Ergebnis reproduzierbar.
+Für H25, P25 und S25 multipliziert die Berechnung jeden Tabellenwert mit dem dimensionslosen Tagesfaktor `−3,92·10⁻¹⁰ t⁴ + 3,20·10⁻⁷ t³ − 7,02·10⁻⁵ t² + 2,10·10⁻³ t + 1,24`. Dabei zählt `t` ab 1 am 1. Januar bis einschließlich 365 bzw. 366. G25 und L25 verwenden die Tabellenwerte direkt. [BDEW-Anwendungshilfe 2025, Abschnitt 2.1](https://www.bdew.de/media/documents/2025-03-17_AWH_Aktualisierte_SLP_Strom_2025_Ver%C3%B6ffentlichung.pdf)
 
-Für ein anderes Modell genügt es, `profilgewichte(zeitachse)` auszutauschen. Die Funktion liefert je Stunde ein positives ganzzahliges Gewicht. `lastprofil_berechnen` multipliziert den Jahresverbrauch mit dem jeweiligen Anteil am Gesamtgewicht. Sie verteilt verbleibende Millionstel kWh auf die Stunden mit den größten Rundungsresten. Dadurch bleibt die Summe auch bei sechs Nachkommastellen exakt. Beim Einlesen für eine exakte Summenprüfung die Verbrauchsspalte als Dezimalzahlen lesen.
+Jede Viertelstunde erhält die Jahresenergie in kWh multipliziert mit ihrem Anteil am gesamten Jahresgewicht. Die Verteilung verbleibender Millionstel kWh auf die größten Rundungsreste sichert die exakte CSV-Jahressumme. Größere Ausgabeintervalle summieren diese gerundeten Energiewerte.
 
 In Jupyter mit dem Projektordner als Arbeitsverzeichnis:
 
 ```python
 from lastprofil import lastprofil_berechnen
 
-profil = lastprofil_berechnen(2026, 5700, bundesland="BY", zeitschritt_minuten=45)  # Beispiel für Bayern.
+profil = lastprofil_berechnen(2026, 5700, bundesland="BY", zeitschritt_minuten=45, profil="P25")  # Beispiel für Bayern.
 profil.head()
 ```
 

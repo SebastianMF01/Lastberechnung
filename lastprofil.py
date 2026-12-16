@@ -1,17 +1,17 @@
-"""Stündlicher Haushaltsverbrauch in kWh, unabhängig von Streamlit."""  # Beschreibt den Zweck und die Einheit dieses Moduls.
+"""BDEW-Intervallenergie in kWh, unabhängig von Streamlit."""  # Beschreibt den Zweck und die Einheit dieses Moduls.
 
 from calendar import isleap  # Importiert die Schaltjahrprüfung.
 from decimal import Decimal  # Lädt den Zahlentyp für exakte Dezimalwerte.
-from math import cos, tau  # Importiert Kosinus und den Vollwinkel von zwei Pi.
-from random import Random  # Lädt den Zufallsgenerator für stündliche Schwankungen.
+from functools import lru_cache  # Hält die einmal gelesene CSV im Speicher.
+from pathlib import Path  # Findet die CSV relativ zu diesem Modul.
 
 import holidays  # Bindet den Feiertagskalender ein.
 import pandas as pd  # Lädt Pandas für Zeitachse und Ergebnistabelle.
 
 
 # 1. Die Zeitachse enthält für jeden Kalendertag genau 24 lokale Modellstunden.
-def zeitachse_erstellen(jahr):  # Definiert die Erstellung aller Stunden eines Jahres.
-    return pd.date_range(f"{jahr}-01-01", periods=24 * (365 + isleap(jahr)), freq="h")  # Erzeugt ab Neujahr 24 Stunden je Tag, im Schaltjahr für einen zusätzlichen Tag.
+def zeitachse_erstellen(jahr, minuten=60):  # Definiert die Erstellung des Zeitrasters eines Jahres.
+    return pd.date_range(f"{jahr}-01-01", periods=(1440 // minuten) * (365 + isleap(jahr)), freq=f"{minuten}min")  # Erzeugt ab Neujahr 24 Stunden je Tag, im Schaltjahr für einen zusätzlichen Tag.
 
 
 # 2. Bundesländer und Feiertagskalender
@@ -39,67 +39,77 @@ def feiertagskalender(jahr, bundesland=None):  # Ohne Länderkennung gelten die 
     return holidays.Germany(years=jahr, subdiv=bundesland)  # Lädt den Kalender für das Jahr und die gewählte Region.
 
 
-# 3. Eigene dimensionslose Tagesgewichte von 00 bis 23 Uhr. Eine Grundlast
-# bleibt nachts bestehen. Am Wochenende verschieben sich Frühstück und Mittag.
-WERKTAG = (36, 30, 27, 26, 28, 41, 79, 105, 83, 66, 62, 70,  # Legt die relativen Werktagsgewichte für 0 bis 11 Uhr fest.
-           85, 77, 69, 73, 89, 113, 140, 148, 129, 104, 76, 49)  # Ergänzt die Werktagsgewichte für 12 bis 23 Uhr.
-SAMSTAG = (44, 36, 31, 28, 27, 30, 39, 61, 93, 112, 108, 116,  # Legt die Samstagsgewichte für 0 bis 11 Uhr fest.
-           129, 109, 89, 83, 91, 108, 130, 139, 128, 109, 84, 61)  # Ergänzt die Samstagsgewichte für 12 bis 23 Uhr.
-SONNTAG = (45, 37, 31, 28, 27, 28, 33, 48, 77, 105, 108, 120,  # Legt die Sonntagsgewichte für 0 bis 11 Uhr fest.
-           142, 121, 97, 88, 92, 109, 128, 137, 121, 96, 68, 47)  # Ergänzt die Sonntagsgewichte für 12 bis 23 Uhr.
+# 3. BDEW-Tabellenwerte laden und auf vollständige, eindeutige Schlüssel prüfen.
+PROFILE = ("H25", "P25", "S25", "G25", "L25")  # Reihenfolge im Auswahlfeld, beginnend mit dem Haushaltsprofil.
+SCHLUESSEL = ["Profil", "Monat", "Tagestyp", "Uhrzeit"]  # Diese vier Merkmale bestimmen einen Tabellenwert.
 
 
-def profilgewichte(zeitachse, bundesland=None):  # Definiert die Gewichtung der Zeitstempel.
-    """Erzeugt ein positives ganzzahliges Gewicht für jede Stunde."""  # Dokumentiert den Rückgabewert der Funktion.
-    jahr = zeitachse[0].year  # Liest das Kalenderjahr aus dem ersten Zeitstempel.
-    feiertage = feiertagskalender(jahr, bundesland)  # Holt die für diese Berechnung geltenden Feiertage.
-    zufall = Random(jahr)  # Startet den Zufallsgenerator reproduzierbar mit der Jahreszahl.
-    gewichte = []  # Bereitet die Liste für die Stundenfaktoren vor.
-    for zeit in zeitachse:  # Verarbeitet die Stunden in ihrer zeitlichen Reihenfolge.
-        if zeit.weekday() == 6 or zeit.date() in feiertage:  # Erkennt Sonntage und Feiertage der gewählten Region anhand des Datums.
-            tag = SONNTAG  # Wählt für diese Tage das Sonntagsprofil.
-        elif zeit.weekday() == 5:  # Erkennt einen Samstag anhand der Wochentagsnummer 5.
-            tag = SAMSTAG  # Wählt das Samstagsprofil.
-        else:  # Erfasst die übrigen Tage von Montag bis Freitag.
-            tag = WERKTAG  # Wählt das Werktagsprofil.
-        # Der Kosinus hebt den Winter um bis zu 15 % an und senkt den Sommer.
-        saison = 1 + 0.15 * cos(tau * (zeit.dayofyear - 15) / (365 + isleap(jahr)))  # Berechnet den Saisonfaktor mit Maximum am 15. Januar und Minimum im Sommer.
-        # Der Faktor 1000 erhält beim Runden die Feinheit der Gewichte.
-        gewichte.append(round(1000 * tag[zeit.hour] * saison * zufall.uniform(0.9, 1.1)))  # Skaliert das Stundengewicht saisonal und zufällig um den Faktor 0,9 bis 1,1 und speichert es ganzzahlig.
-    return gewichte  # Gibt alle Stundenfaktoren in chronologischer Reihenfolge zurück.
+@lru_cache(maxsize=1)  # Alle Berechnungen im selben Prozess verwenden dieselbe geprüfte Tabelle.
+def profildaten_laden():  # Lädt und prüft die vollständige BDEW-Tabelle.
+    pfad = Path(__file__).parent / "Datenaufbereitung_Lastprofile" / "bdew_lastprofile.csv"  # Projektbezogener Datenpfad.
+    daten = pd.read_csv(pfad, sep=";", usecols=SCHLUESSEL + ["Wert"], dtype={"Wert": str})  # Liest Dezimalwerte ohne binäre Rundung.
+    index = pd.MultiIndex.from_frame(daten[SCHLUESSEL])  # Bildet die Schlüssel unabhängig von der Zeilenreihenfolge.
+    if index.has_duplicates:  # Jeder Profilschlüssel darf nur einmal vorkommen.
+        raise ValueError(f"Doppelter BDEW-Eintrag: {index[index.duplicated()][0]}")  # Nennt den ersten mehrfach vorhandenen Schlüssel.
+    uhrzeiten = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 15, 30, 45)]  # 96 Intervallanfänge pro Tag.
+    erwartet = pd.MultiIndex.from_product([PROFILE, range(1, 13), ("WT", "SA", "FT"), uhrzeiten])  # Bildet alle benötigten Kombinationen aus den vier Schlüsselspalten.
+    fehlend = erwartet.difference(index)  # Prüft alle Profile und Monate bereits beim Einlesen.
+    if len(fehlend):  # Erkennt Lücken in der Profiltabelle.
+        raise ValueError(f"Fehlender BDEW-Eintrag: {fehlend[0]}")  # Nennt die erste fehlende Zuordnung.
+    if not daten["Wert"].str.fullmatch(r"[0-9]+(?:\.[0-9]+)?").fillna(False).all():  # Prüft auch leere Felder und ungültige Zahlen vor der Umrechnung.
+        raise ValueError("Die Spalte Wert muss nichtnegative Dezimalzahlen enthalten.")  # Meldet einen ungültigen Ausgangswert.
+    werte = daten["Wert"].map(Decimal)  # Liest die Dezimalstellen der Originaldatei exakt.
+    stellen = max(-wert.as_tuple().exponent for wert in werte)  # Gemeinsame Skala für die ganzzahlige Verteilung.
+    daten["Wert"] = [int(wert.scaleb(stellen)) for wert in werte]  # Der gemeinsame Faktor kürzt sich bei der Normierung.
+    return daten  # Stellt die geprüften Tabellenwerte zur weiteren Verwendung bereit.
 
 
-# 4. Jede Stunde erhält ihren Anteil am Jahresgewicht. Ganze Millionstel kWh
-# und die Verteilung der größten Divisionsreste sichern die exakte CSV-Summe.
-def lastprofil_berechnen(jahr, jahresverbrauch_kwh, bundesland=None, zeitschritt_minuten=60):  # Definiert die Berechnung für Kalenderjahr und Jahresenergie in kWh.
+# 4. Viertelstunden nach Profil, Monat, Tagestyp und Uhrzeit zuordnen und dynamisieren.
+def profilgewichte(zeitachse, bundesland=None, profil="H25"):  # Berechnet das relative Jahresprofil auf Basis der CSV.
+    feiertage = feiertagskalender(zeitachse[0].year, bundesland)  # Verwendet den Kalender des gewählten Bundeslands.
+    kalender = pd.DataFrame({"Profil": profil, "Monat": zeitachse.month, "Tagestyp": "WT",  # Übernimmt Profil und Monat und setzt zunächst den Tagestyp Werktag.
+                             "Uhrzeit": zeitachse.strftime("%H:%M")})  # Verwendet den Intervallbeginn als Uhrzeit.
+    kalender.loc[zeitachse.weekday == 5, "Tagestyp"] = "SA"  # Samstage erhalten das Samstagsprofil.
+    freie_tage = (zeitachse.weekday == 6) | zeitachse.normalize().isin(pd.to_datetime(list(feiertage)))  # Erkennt Sonntage und Feiertage unabhängig von der Uhrzeit.
+    kalender.loc[freie_tage, "Tagestyp"] = "FT"  # Feiertage überschreiben auch die Samstagszuordnung.
+    tabelle = kalender.merge(profildaten_laden(), on=SCHLUESSEL, how="left", validate="many_to_one")  # Ordnet jedem Intervall genau eine Tabellenzeile zu.
+    if tabelle["Wert"].isna().any():  # Verhindert eine Berechnung mit unzugeordneten Viertelstunden.
+        raise ValueError(f"Kein BDEW-Wert für {profil} im angeforderten Kalender.")  # Meldet einen fehlgeschlagenen Abgleich mit dem Kalender.
+    gewichte = tabelle["Wert"].tolist()  # Python-Ganzzahlen vermeiden Überläufe bei der Multiplikation.
+    if profil in ("H25", "P25", "S25"):  # Wählt die drei dynamisierten Haushaltsprofile.
+        # BDEW 2025, Anwendungshilfe Abschnitt 2.1: Tagespolynom mal 10^12.
+        # Die gemeinsame Skalierung fällt bei der anschließenden Normierung heraus.
+        faktoren = {t: -392*t**4 + 320000*t**3 - 70200000*t**2 + 2100000000*t + 1240000000000  # Wertet das skalierte BDEW-Polynom mit ganzzahligen Koeffizienten aus.
+                    for t in range(1, 367)}  # Der 1. Januar hat Tagesnummer 1, Schaltjahre reichen bis 366.
+        gewichte = [wert * faktoren[tag] for wert, tag in zip(gewichte, zeitachse.dayofyear)]  # Multipliziert jeden Viertelstundenwert mit seinem Tagesfaktor.
+    return gewichte  # Liefert die Gewichte in zeitlicher Reihenfolge.
+
+
+# 5. Viertelstunden auf die Jahresenergie normieren und Rundungsreste verteilen.
+def lastprofil_berechnen(jahr, jahresverbrauch_kwh, bundesland=None, zeitschritt_minuten=60, profil="H25"):  # Normiert das gewählte Profil und erzeugt die Ausgabetabelle.
     menge = Decimal(str(jahresverbrauch_kwh))  # Liest den Jahresverbrauch über seine dezimale Schreibweise ein.
     if not menge.is_finite() or menge < 0:  # Prüft, ob der Verbrauch endlich und mindestens null ist.
         raise ValueError("Bitte einen endlichen, nichtnegativen Jahresverbrauch eingeben.")  # Bricht bei unzulässigen Werten mit einer Fehlermeldung ab.
     einheiten = menge * 1_000_000  # Rechnet kWh in Millionstel kWh um.
     if einheiten != int(einheiten):  # Prüft, ob ein Bruchteil eines Millionstels übrig bleibt.
         raise ValueError("Der Jahresverbrauch darf höchstens sechs Nachkommastellen haben.")  # Meldet eine für das CSV-Format zu feine Eingabe.
-    zeiten = zeitachse_erstellen(jahr)  # Erzeugt alle Zeitstempel des Kalenderjahres.
-    gewichte = profilgewichte(zeiten, bundesland)  # Berechnet den relativen Verbrauchsfaktor für jede Stunde.
+    zeiten = zeitachse_erstellen(jahr, 15)  # Erzeugt alle Viertelstundenanfänge des Kalenderjahres.
+    gewichte = profilgewichte(zeiten, bundesland, profil)  # Berechnet den relativen Verbrauchsfaktor für jede Viertelstunde.
     gesamtgewicht = sum(gewichte)  # Addiert die Gewichte als Bezugsgröße für die Verteilung.
+    if gesamtgewicht <= 0:  # Ein Nullprofil lässt sich nicht auf einen Verbrauch normieren.
+        raise ValueError(f"Das BDEW-Profil {profil} hat kein positives Jahresgewicht.")  # Meldet einen ungültigen Nenner für die Normierung.
     anteile, reste = zip(*(divmod(int(einheiten) * g, gesamtgewicht) for g in gewichte))  # Teilt die gewichteten Millionstel durch das Gesamtgewicht und sammelt Ganzzahlanteile und Reste.
-    werte = list(anteile)  # Kopiert die abgerundeten Stundenanteile in eine veränderbare Liste.
-    reihenfolge = sorted(range(len(werte)), key=reste.__getitem__, reverse=True)  # Sortiert die Stundenpositionen nach absteigendem Divisionsrest.
-    for position in reihenfolge[:int(einheiten) - sum(werte)]:  # Wählt genau so viele Stunden mit großem Rest aus, wie noch Millionstel fehlen.
-        werte[position] += 1  # Teilt der ausgewählten Stunde ein zusätzliches Millionstel kWh zu.
+    werte = list(anteile)  # Kopiert die abgerundeten Viertelstundenanteile in eine veränderbare Liste.
+    reihenfolge = sorted(range(len(werte)), key=reste.__getitem__, reverse=True)  # Sortiert die Viertelstundenpositionen nach absteigendem Divisionsrest.
+    for position in reihenfolge[:int(einheiten) - sum(werte)]:  # Wählt genau so viele Viertelstunden mit großem Rest aus, wie noch Millionstel fehlen.
+        werte[position] += 1  # Teilt der ausgewählten Viertelstunde ein zusätzliches Millionstel kWh zu.
     return intervalltabelle(zeiten, werte, zeitschritt_minuten)  # Fasst die Energie im gewünschten Zeitraster zusammen.
 
 
-# 5. Stundenenergie aufteilen und im gewählten Zeitschritt ausgeben.
-def intervalltabelle(zeiten, werte, minuten):  # Erwartet Stundenanfänge und ganzzahlige Millionstel kWh je Stunde.
-    if minuten not in (15, 30, 45, 60):  # Prüft den Zeitschritt auch bei direktem Aufruf aus Jupyter.
-        raise ValueError("Der Zeitschritt muss 15, 30, 45 oder 60 Minuten betragen.")  # Benennt die zulässigen Raster.
-    if minuten != 60:  # Für kürzere Intervalle bilden Viertelstunden das gemeinsame Grundraster.
-        viertelwerte = []  # Sammelt die Energie jeder Viertelstunde in Millionstel kWh.
-        for energie in werte:  # Verteilt jede bereits gerundete Stundenenergie separat.
-            anteil, rest = divmod(energie, 4)  # Ermittelt vier gleiche Grundanteile und den ganzzahligen Rest.
-            viertelwerte.extend(anteil + (i < rest) for i in range(4))  # Verteilt übrige Millionstel auf die ersten Viertelstunden.
-        breite = minuten // 15  # Bestimmt die Anzahl der Viertelstunden je Ausgabeintervall.
-        werte = [sum(viertelwerte[i:i + breite]) for i in range(0, len(viertelwerte), breite)]  # Addiert auch über Stundengrenzen hinweg.
-        zeiten = pd.date_range(zeiten[0], periods=len(werte), freq=f"{minuten}min")  # Bildet den Beginn jedes Intervalls ab.
-    return pd.DataFrame({"Zeitstempel": zeiten,  # Erstellt die Ergebnistabelle mit einer Zeitstempelspalte.
-                         "Verbrauch_kWh": [Decimal(w).scaleb(-6) for w in werte]})  # Rechnet die ganzzahligen Millionstel als exakte Dezimalwerte in kWh zurück.
+# 6. Viertelstundenenergien ohne weitere Rundung im Ausgaberaster summieren.
+def intervalltabelle(zeiten, werte, minuten):  # Fasst Viertelstunden zu Ausgabeintervallen zusammen.
+    if minuten not in (15, 30, 45, 60):  # Unterstützt dieselben Raster wie der Schieber.
+        raise ValueError("Der Zeitschritt muss 15, 30, 45 oder 60 Minuten betragen.")  # Meldet ein nicht unterstütztes Zeitraster.
+    breite = minuten // 15  # Eine Ausgabestunde enthält vier Viertelstundenenergien.
+    energien = [Decimal(sum(werte[i:i + breite])).scaleb(-6) for i in range(0, len(werte), breite)]  # Addiert Millionstel kWh je Intervall und rechnet in kWh um.
+    return pd.DataFrame({"Zeitstempel": zeiten[::breite], "Verbrauch_kWh": energien})  # Energie in kWh je Intervall.
